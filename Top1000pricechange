@@ -1,12 +1,11 @@
-
 import json
 import os
 import time
 import requests
 
 # ================= CONFIGURATION =================
-TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "9066479057:AAEXP1imBf3tILAHWWyfrZVJD5w6sDzRw3M")
-CHAT_ID = os.getenv("CHAT_ID", "2066231448)
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "PASTE_BOT_TOKEN_HERE")
+CHAT_ID = os.getenv("CHAT_ID", "PASTE_CHAT_ID_HERE")
 
 TOP_N = 1000
 PER_PAGE = 250
