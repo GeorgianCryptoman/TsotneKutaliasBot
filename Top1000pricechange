@@ -1,1 +1,167 @@
 
+import json
+import os
+import time
+import requests
+
+# ================= CONFIGURATION =================
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "9066479057:AAEXP1imBf3tILAHWWyfrZVJD5w6sDzRw3M")
+CHAT_ID = os.getenv("CHAT_ID", "2066231448)
+
+TOP_N = 1000
+PER_PAGE = 250
+WINDOW_SECONDS = 10 * 60     # 10 minutes
+THRESHOLD_PERCENT = 5.0      # >= 5% price change
+ALERT_COOLDOWN_SEC = 30 * 60 # 30 min cooldown per coin to avoid duplicate spam
+HISTORY_FILE = "price_history.json"
+
+COINGECKO_MARKETS_URL = "https://api.coingecko.com/api/v3/coins/markets"
+HEADERS = {
+    "Accept": "application/json",
+    "User-Agent": "Mozilla/5.0 Top1000CryptoAlertBot/1.0"
+}
+# =================================================
+
+
+def send_telegram(message: str) -> None:
+    if not TELEGRAM_TOKEN or not CHAT_ID or "PASTE_" in TELEGRAM_TOKEN:
+        print("Telegram token or chat_id is not configured.")
+        return
+    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+    payload = {
+        "chat_id": CHAT_ID,
+        "text": message,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True
+    }
+    try:
+        resp = requests.post(url, json=payload, timeout=15)
+        resp.raise_for_status()
+    except Exception as e:
+        print(f"Telegram send error: {e}")
+
+
+def fetch_top_1000_coins() -> list:
+    coins = []
+    pages = TOP_N // PER_PAGE
+    for page in range(1, pages + 1):
+        params = {
+            "vs_currency": "usd",
+            "order": "market_cap_desc",
+            "per_page": PER_PAGE,
+            "page": page,
+            "sparkline": "false"
+        }
+        for attempt in range(3):
+            try:
+                resp = requests.get(
+                    COINGECKO_MARKETS_URL,
+                    params=params,
+                    headers=HEADERS,
+                    timeout=20
+                )
+                if resp.status_code == 429:
+                    sleep_sec = 15 * (attempt + 1)
+                    print(f"Rate limited (429) on page {page}, sleeping {sleep_sec}s...")
+                    time.sleep(sleep_sec)
+                    continue
+                resp.raise_for_status()
+                batch = resp.json()
+                if isinstance(batch, list):
+                    coins.extend(batch)
+                break
+            except Exception as e:
+                print(f"Error fetching page {page} (attempt {attempt + 1}): {e}")
+                time.sleep(5)
+        time.sleep(1.5)  # Polite delay between pages
+    return coins
+
+
+def load_state() -> dict:
+    if not os.path.exists(HISTORY_FILE):
+        return {"history": {}, "last_alerts": {}}
+    try:
+        with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return {
+                "history": data.get("history", {}),
+                "last_alerts": data.get("last_alerts", {})
+            }
+    except Exception:
+        return {"history": {}, "last_alerts": {}}
+
+
+def save_state(state: dict) -> None:
+    try:
+        with open(HISTORY_FILE, "w", encoding="utf-8") as f:
+            json.dump(state, f)
+    except Exception as e:
+        print(f"Error saving state: {e}")
+
+
+def main() -> None:
+    now = time.time()
+    state = load_state()
+    history = state["history"]
+    last_alerts = state["last_alerts"]
+
+    coins = fetch_top_1000_coins()
+    if not coins:
+        print("No coin data fetched.")
+        return
+
+    alerts_sent = 0
+
+    for coin in coins:
+        coin_id = coin.get("id")
+        symbol = (coin.get("symbol") or "").upper()
+        name = coin.get("name") or symbol
+        rank = coin.get("market_cap_rank")
+        price = coin.get("current_price")
+
+        if not coin_id or price is None or price <= 0:
+            continue
+
+        points = history.get(coin_id, [])
+        points.append([now, float(price)])
+
+        # Keep records up to 20 minutes to find the closest ~10-minute-ago snapshot
+        cutoff_keep = now - (20 * 60)
+        points = [p for p in points if p[0] >= cutoff_keep]
+        history[coin_id] = points
+
+        # Look for a snapshot around 10 minutes ago (between 8 and 15 minutes ago)
+        target_ts = now - WINDOW_SECONDS
+        candidates = [p for p in points if (now - 15 * 60) <= p[0] <= (now - 8 * 60)]
+
+        if candidates:
+            # Pick snapshot closest to 10 minutes ago
+            old_ts, old_price = min(candidates, key=lambda p: abs(p[0] - target_ts))
+            if old_price > 0:
+                pct_change = ((float(price) - old_price) / old_price) * 100.0
+                if abs(pct_change) >= THRESHOLD_PERCENT:
+                    last_alert_ts = last_alerts.get(coin_id, 0)
+                    if (now - last_alert_ts) >= ALERT_COOLDOWN_SEC:
+                        direction = "🟢 PUMP" if pct_change > 0 else "🔴 DUMP"
+                        mins_ago = round((now - old_ts) / 60.0, 1)
+                        msg = (
+                            f"{direction} <b>{name} (#{symbol})</b> | Rank #{rank}\n"
+                            f"⚡ 10-Min Change: <b>{pct_change:+.2f}%</b>\n"
+                            f"💵 Now: <code>${float(price):g}</code>\n"
+                            f"🕒 ~{mins_ago}m ago: <code>${old_price:g}</code>"
+                        )
+                        send_telegram(msg)
+                        last_alerts[coin_id] = now
+                        alerts_sent += 1
+
+    # Prune stale coins no longer in top 1000
+    active_ids = {c.get("id") for c in coins if c.get("id")}
+    history = {k: v for k, v in history.items() if k in active_ids}
+    last_alerts = {k: v for k, v in last_alerts.items() if k in active_ids}
+
+    save_state({"history": history, "last_alerts": last_alerts})
+    print(f"Checked {len(coins)} coins. Alerts sent: {alerts_sent}")
+
+
+if __name__ == "__main__":
+    main()
