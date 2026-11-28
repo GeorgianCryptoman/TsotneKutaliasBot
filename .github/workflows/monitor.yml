@@ -35,3 +35,4 @@ jobs:
           git add price_history.json
           git diff --staged --quiet || git commit -m "Update 10m price history"
           git push
+
